@@ -83,7 +83,16 @@ The detector can miss regions or propose non-barcodes. A successful whole-image 
 
 ## Offline operation and POS integration
 
-The service worker caches the POS policy, QR geometry/recovery modules, linear/QR source-signal recovery, QR erasure recovery, camera frame fusion, frame analysis, frame selection and native decoder with the app. The current offline cache is 1.13.2. An older cache must not report these new capabilities as ready. Apply the available update and use **How to use it offline → Check offline readiness** if files are missing. Clearing browser data or storage eviction may require another online setup.
+The service worker caches the POS policy, QR geometry/recovery modules, linear/QR source-signal recovery, QR erasure recovery, camera frame fusion, frame analysis, frame selection and native decoder with the app. The current offline release is 1.13.3. Each cache also has a content revision, and downloaded assets must match the hashes embedded in that release's service worker. Offline repair and missing-file retries refuse files from a different release instead of mixing them into the active app. Apply the available update and use **How to use it offline → Check offline readiness** if files are missing. Clearing browser data or storage eviction may require another online setup.
+
+After changing cached files under `web/`, regenerate the offline manifest before publishing the complete web directory:
+
+```powershell
+python tools/update-offline-manifest.py
+python tools/update-offline-manifest.py --check
+```
+
+The check fails if the committed hashes no longer match the web files. GitHub Actions runs it as part of verification. Preserve the served file contents: CDN minification, injected HTML, or line-ending changes invalidate the hashes. Normal HTTP compression is compatible. If a newer deployment is already online, accept its app update; the active release cannot repair a missing file using different release bytes.
 
 This browser mode does not call `POST /v1/pos/decode`; that remains a separate server-side option documented in [POS-DECODING.md](POS-DECODING.md). Neither path performs catalogue lookup, pricing or cart updates. Your POS should accept only a unique, exact catalogue match and prevent a retried scan attempt from adding an item twice. The scanner's history deduplicates values; it is not a cart or quantity counter.
 

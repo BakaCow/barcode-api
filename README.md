@@ -138,7 +138,9 @@ EAN-13 requires 13 digits, including a correct check digit; UPC-A requires 12. E
 
 ## Read an image
 
-Upload one PNG, JPEG, or WebP image as the multipart field `file`. The file limit is 10 MiB; the decoded image limit is 20 million pixels. Animated images are rejected. A JPEG that carries extra embedded pictures, as phones add for depth maps, is read as an ordinary photo. HEIC photos, the iPhone camera default, are not supported and return 415 with a message saying so; convert them to JPEG first. PDF and SVG input are not supported.
+Upload one PNG, JPEG, or WebP image as the multipart field `file`. The file limit is 10 MiB; the decoded image limit is 20 million pixels, with neither dimension exceeding 65,535 pixels. Oversized dimensions return HTTP 413 before decoding. Animated images are rejected. A JPEG that carries extra embedded pictures, as phones add for depth maps, is read as an ordinary photo. HEIC photos, the iPhone camera default, are not supported and return 415 with a message saying so; convert them to JPEG first. PDF and SVG input are not supported.
+
+16-bit grayscale PNGs are scaled from the full 0–65,535 sample range into 8-bit grayscale before decoding, preserving exact transparent samples on white. Very narrow tonal differences can still collapse during this conversion; provide a contrast-adjusted image when needed.
 
 The JSON response contains:
 
@@ -157,7 +159,7 @@ Invalid images return 400, missing or wrong keys return 401, oversized inputs re
 
 ## Decode a burst for a POS
 
-`POST /v1/pos/decode` defaults to `ean13`, `upca`, `code128` and `qr`, requiring the same decoded text, raw payload and format in two distinct images. Send one to five still images together; the combined limits are 10 MiB and 20 million decoded pixels, including duplicate uploads. Identical normalized images count only once. There is no confirmation memory between requests.
+`POST /v1/pos/decode` defaults to `ean13`, `upca`, `code128` and `qr`, requiring the same decoded text, raw payload and format in two distinct images. Send one to five still images together; the combined limits are 10 MiB and 20 million decoded pixels, including duplicate uploads. Each image dimension must be at most 65,535 pixels. Identical normalized images count only once. There is no confirmation memory between requests.
 
 With the API running and its key in the request terminal's `BARCODE_API_KEY` variable, send two captures of the same label:
 

@@ -11,3 +11,9 @@
 # Preserve byte-for-byte provenance for vendored source maps and license text.
 web/vendor/zbar/index.js.map text eol=lf
 web/vendor/zbar/LICENSE.txt text eol=lf
+# Offline integrity hashes cover the same bytes in local and deployed checkouts.
+web/**/*.html text eol=lf
+web/**/*.css text eol=lf
+web/**/*.svg text eol=lf
+web/**/*.txt text eol=lf
+web/manifest.webmanifest text eol=lf

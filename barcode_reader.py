@@ -20,6 +20,7 @@ import qr_signal
 import qr_damage
 
 
+MAX_IMAGE_DIMENSION = 65_535  # ZXing-C++ limits each side independently.
 MAX_RETRY_PIXELS = 4_000_000
 RETRY_SECONDS = 2.5
 PointMap = Callable[[float, float], tuple[float, float]]
@@ -166,9 +167,14 @@ def _records(codes, size: tuple[int, int], mapping: PointMap | None = None, *, r
     return records
 
 
+def _retry_scale(width: int, height: int, *, max_scale: float = 1.0) -> float:
+    return min(max_scale, math.sqrt(MAX_RETRY_PIXELS / (width * height)),
+               MAX_IMAGE_DIMENSION / max(width, height))
+
+
 def _working_image(image: Image.Image):
     """Bound retry allocations while retaining a map to original coordinates."""
-    factor = min(1.0, math.sqrt(MAX_RETRY_PIXELS / (image.width * image.height)))
+    factor = _retry_scale(image.width, image.height)
     width = max(1, min(MAX_RETRY_PIXELS, math.floor(image.width * factor)))
     height = max(1, min(MAX_RETRY_PIXELS // width, math.floor(image.height * factor)))
     size = (width, height)
@@ -193,7 +199,7 @@ def _rotated(image: Image.Image, angle: float = 45):
     c, s = math.cos(math.radians(angle)), math.sin(math.radians(angle))
     natural_width = math.ceil(abs(image.width * c) + abs(image.height * s))
     natural_height = math.ceil(abs(image.width * s) + abs(image.height * c))
-    scale = min(1.0, math.sqrt(MAX_RETRY_PIXELS / (natural_width * natural_height)))
+    scale = _retry_scale(natural_width, natural_height)
     width, height = max(1, math.floor(natural_width * scale)), max(1, math.floor(natural_height * scale))
     a, b, d, e = c / scale, -s / scale, s / scale, c / scale
     tx = image.width / 2 - a * width / 2 - b * height / 2
@@ -479,7 +485,7 @@ def _independent_agreement(records, observed, working, mapping, original_size, s
     if proof_cache is None:
         proof_cache = {}
     checked = proof_cache.get('records', [])
-    factor = min(2.0, math.sqrt(MAX_RETRY_PIXELS / (working.width * working.height)))
+    factor = _retry_scale(working.width, working.height, max_scale=2.0)
     if observations and 'records' not in proof_cache and factor > 1.05 and monotonic() - started < RETRY_SECONDS:
         width, height = math.floor(working.width * factor), math.floor(working.height * factor)
         with working.resize((width, height), Image.Resampling.BILINEAR) as enlarged:
@@ -694,7 +700,7 @@ def read_barcodes(image: Image.Image, *, allowed_formats: Sequence[str] | None =
                         with ImageChops.subtract(working, background, offset=128) as local:
                             candidate = ImageOps.autocontrast(local, cutoff=0.5)
                 elif attempt == 5:
-                    factor = min(2.0, math.sqrt(MAX_RETRY_PIXELS / (contrast.width * contrast.height)))
+                    factor = _retry_scale(contrast.width, contrast.height, max_scale=2.0)
                     width = max(1, math.floor(contrast.width * factor))
                     height = max(1, min(MAX_RETRY_PIXELS // width, math.floor(contrast.height * factor)))
                     if width <= contrast.width and height <= contrast.height:

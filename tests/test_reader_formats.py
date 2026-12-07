@@ -2,6 +2,7 @@
 import base64
 import json
 from pathlib import Path
+from time import monotonic
 import zlib
 
 from PIL import Image
@@ -40,6 +41,45 @@ def observe_native(monkeypatch):
 
     monkeypatch.setattr(zxingcpp, 'read_barcodes', observed)
     return calls
+
+
+@pytest.fixture
+def native_view_sizes(monkeypatch):
+    native = zxingcpp.read_barcodes
+    sizes = []
+
+    def observed(image, **options):
+        sizes.append(image.size)
+        assert max(image.size) <= 65_535, "Recovery view exceeds the native side limit"
+        return native(image, **options)
+
+    monkeypatch.setattr(zxingcpp, 'read_barcodes', observed)
+    return sizes
+
+
+@pytest.mark.parametrize("size, enlarged", [((40_000, 1), (65_535, 1)), ((1, 40_000), (1, 65_535))])
+def test_retry_upscale_stays_within_native_side_limit(reader, native_view_sizes, size, enlarged):
+    with Image.new("L", size, 255) as image:
+        assert reader.read_barcodes(image, allowed_formats=["qr"]) == []
+    assert enlarged in native_view_sizes
+
+
+def test_code128_corroboration_upscale_stays_within_native_side_limit(reader, native_view_sizes):
+    points = ((2, 0), (100, 0), (100, 2), (2, 2))
+    observed = [reader.DecodedBarcode("", zxingcpp.BarcodeFormat.Code128, b"unproved", points)]
+    with Image.new("L", (40_000, 3), 255) as image:
+        assert reader._independent_agreement([], observed, image, lambda x, y: (x, y),
+                                             image.size, monotonic()) == []
+    assert native_view_sizes == [(65_535, 4)]
+
+
+def test_shallow_rotation_preserves_native_side_limit_and_source_center(reader):
+    with Image.new("L", (65_535, 1), 255) as image:
+        candidate, to_source = reader._rotated(image, angle=0.001)
+        with candidate:
+            assert max(candidate.size) == 65_535
+            center = ((candidate.width - 1) / 2, (candidate.height - 1) / 2)
+            assert to_source(*center) == pytest.approx(((image.width - 1) / 2, 0))
 
 
 def test_supported_pos_names_and_alias_families_are_explicit(reader):

@@ -2,26 +2,52 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import vm from 'node:vm';
+import { webcrypto } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 const source = await fs.readFile(new URL('../web/sw.js', import.meta.url), 'utf8');
 
-function harness(scope = 'https://example.test/scan/') {
+const webRoot = new URL('../web/', import.meta.url);
+const fileBytes = new Map();
+function asset(path) {
+  const file = path.endsWith('/') ? path + 'index.html' : path;
+  if (!fileBytes.has(file)) fileBytes.set(file, fs.readFile(new URL(file, webRoot)));
+  return fileBytes.get(file);
+}
+
+async function assertServes(response, path) {
+  assert.ok(response?.ok, path);
+  assert.deepEqual(Buffer.from(await response.arrayBuffer()), await asset(path));
+}
+
+const defaultScope = 'https://example.test/scan/';
+function harness(scope = defaultScope, workerSource = source, stores = new Map()) {
   const listeners = new Map();
-  const stores = new Map();
-  const state = { failURL: null, offline: false, fetched: [], claimed: false, skipped: false };
+  const state = { failURL: null, failWrite: null, overrides: new Map(), offline: false, fetched: [], claimed: false, skipped: false };
   const fetch = async request => {
     const url = typeof request === 'string' ? request : request.url;
     state.fetched.push(url);
     if (state.offline || url === state.failURL) throw new Error('Network unavailable');
-    return new Response(`asset:${url}`);
+    const path = './' + new URL(url).pathname.slice(new URL(scope).pathname.length);
+    return new Response(state.overrides.get(path) ?? await asset(path));
   };
   const caches = {
     async open(name) {
+      if (state.failRead === 'open') throw new Error('Cache unavailable');
       if (!stores.has(name)) stores.set(name, new Map());
       const items = stores.get(name);
       return {
-        async match(request) { return items.get(typeof request === 'string' ? request : request.url)?.clone(); },
-        async put(request, response) { items.set(typeof request === 'string' ? request : request.url, response); },
+        async match(request) {
+          if (state.failRead === 'match') throw new Error('Cache lookup failed');
+          return items.get(typeof request === 'string' ? request : request.url)?.clone();
+        },
+        async put(request, response) {
+          const url = typeof request === 'string' ? request : request.url;
+          if (url === state.failWrite) throw new Error('Storage quota exceeded');
+          items.set(url, response);
+        },
         async addAll(requests) {
           // Match Cache.addAll's all-or-nothing semantics.
           const responses = await Promise.all(requests.map(fetch));
@@ -38,7 +64,7 @@ function harness(scope = 'https://example.test/scan/') {
     async skipWaiting() { state.skipped = true; },
     addEventListener(type, callback) { listeners.set(type, callback); },
   };
-  vm.runInNewContext(source, { self, caches, fetch, URL, Request, Response });
+  vm.runInNewContext(workerSource, { self, caches, fetch, URL, Request, Response, crypto: webcrypto });
   async function lifecycle(type) {
     let work;
     listeners.get(type)({ waitUntil(promise) { work = promise; } });
@@ -116,8 +142,8 @@ test('explicit repair restores files after partial cache eviction', async () => 
   assert.equal(repaired.error, undefined);
   assert.equal(items.size, total);
   app.state.offline = true;
-  assert.match(await (await app.request('./', { mode: 'navigate' })).text(), /index.html/);
-  assert.match(await (await app.request('./vendor/zxing_reader.wasm')).text(), /zxing_reader.wasm/);
+  await assertServes(await app.request('./', { mode: 'navigate' }), './index.html');
+  await assertServes(await app.request('./vendor/zxing_reader.wasm'), './vendor/zxing_reader.wasm');
 });
 
 test('failed repair reports incomplete status while preserving usable cached files', async () => {
@@ -132,8 +158,8 @@ test('failed repair reports incomplete status while preserving usable cached fil
   assert.match(repaired.error, /Connect to the internet/);
   assert.deepEqual([...items.keys()], before);
   app.state.offline = true;
-  assert.match(await (await app.request('./', { mode: 'navigate' })).text(), /index.html/);
-  assert.match(await (await app.request('./app.js')).text(), /app.js/);
+  await assertServes(await app.request('./', { mode: 'navigate' }), './index.html');
+  await assertServes(await app.request('./app.js'), './app.js');
 });
 
 test('offline navigation and decoder assets work at a nested scope', async () => {
@@ -142,8 +168,8 @@ test('offline navigation and decoder assets work at a nested scope', async () =>
   await app.lifecycle('activate');
   app.state.offline = true;
   const before = app.state.fetched.length;
-  assert.match(await (await app.request('./', { mode: 'navigate' })).text(), /barcode-api\/index.html/);
-  assert.match(await (await app.request('./vendor/zxing_reader.wasm')).text(), /zxing_reader.wasm/);
+  await assertServes(await app.request('./', { mode: 'navigate' }), './index.html');
+  await assertServes(await app.request('./vendor/zxing_reader.wasm'), './vendor/zxing_reader.wasm');
   assert.equal(app.state.fetched.length, before);
   assert.equal(app.state.claimed, true);
 });
@@ -156,7 +182,7 @@ test('offline credits and license navigations return the document rather than th
   for (const filename of ['THIRD-PARTY.txt', 'ZXING-WASM-LICENSE.txt',
     'ZXING-CPP-LICENSE.txt', 'ZXING-WASM-CPP-LICENSE.txt', 'PUBLIC-SANS-LICENSE.txt']) {
     const response = await app.request(`./vendor/${filename}`, { mode: 'navigate' });
-    assert.equal(await response.text(), `asset:https://example.test/scan/vendor/${filename}`);
+    await assertServes(response, `./vendor/${filename}`);
   }
   assert.equal(app.state.fetched.length, before);
 });
@@ -168,7 +194,7 @@ test('cached lab navigation serves lab pages rather than the main scanner shell'
   const before = app.state.fetched.length;
   for (const path of ['./lab/', './lab/index.html']) {
     const response = await app.request(path, { mode: 'navigate' });
-    assert.equal(await response.text(), `asset:${new URL(path, 'https://example.test/barcode-api/').href}`);
+    await assertServes(response, path);
   }
   assert.equal(app.state.fetched.length, before);
 });
@@ -217,4 +243,131 @@ test('activation only removes old caches belonging to the same app scope', async
   assert.equal(app.stores.has('another-app'), true);
   await app.message('ACTIVATE_UPDATE');
   assert.equal(app.state.skipped, true);
+});
+
+test('repair rejects another release before writing any entries', async () => {
+  const app = harness();
+  await app.lifecycle('install');
+  const items = [...app.stores.values()][0];
+  const missing = new URL('styles.css', defaultScope).href;
+  app.state.overrides.set('./app.js', 'new release');
+  const intact = await app.message('REPAIR_OFFLINE');
+  assert.ok(intact.error);
+  assert.equal(intact.ready, true);
+  await assertServes(await app.request('./app.js'), './app.js');
+  items.delete(missing);
+  const repaired = await app.message('REPAIR_OFFLINE');
+  assert.ok(repaired.error);
+  assert.equal(repaired.ready, false);
+  assert.equal(items.has(missing), false);
+  await assertServes(await app.request('./app.js'), './app.js');
+});
+
+test('a failed reinstall leaves the installed release usable', async () => {
+  const app = harness();
+  await app.lifecycle('install');
+  app.state.overrides.set('./app.js', 'new release');
+  await assert.rejects(app.lifecycle('install'));
+  app.state.offline = true;
+  await assertServes(await app.request('./app.js'), './app.js');
+  assert.equal((await app.message('OFFLINE_STATUS')).ready, true);
+});
+
+for (const [request, file, options] of [
+  ['./app.js?reload=1', './app.js', {}],
+  ['./', './index.html', { mode: 'navigate' }],
+  ['./index.html?reload=1', './index.html', { mode: 'navigate' }],
+]) {
+  test(`a cache miss cannot serve or store different release bytes for ${request}`, async () => {
+    const app = harness();
+    await app.lifecycle('install');
+    const items = [...app.stores.values()][0];
+    const key = new URL(file, defaultScope).href;
+    items.delete(key);
+    app.state.overrides.set(file, 'new release');
+    app.state.overrides.set('./', 'new release');
+    const response = await app.request(request, options);
+    assert.equal(response?.ok, false);
+    assert.notEqual(await response.text(), 'new release');
+    assert.equal(items.has(key), false);
+    app.state.overrides.clear();
+    await assertServes(await app.request(request, options), file);
+    assert.equal(items.has(key), true);
+  });
+}
+
+for (const failure of ['open', 'match', 'body']) {
+  test(`a cache ${failure} failure falls back only to the pinned network asset`, async () => {
+    const app = harness();
+    await app.message('OFFLINE_STATUS');
+    const items = [...app.stores.values()][0];
+    const key = new URL('index.html', defaultScope).href;
+    if (failure === 'body') {
+      const unreadable = new ReadableStream({
+        pull(controller) { controller.error(new Error('Stored body unreadable')); },
+      });
+      items.set(key, new Response(unreadable));
+    } else {
+      app.state.failRead = failure;
+    }
+    const cached = items.get(key);
+    app.state.overrides.set('./index.html', 'changed shell');
+    const rejected = await app.request('./', { mode: 'navigate' });
+    assert.equal(rejected.status, 503);
+    assert.notEqual(await rejected.text(), 'changed shell');
+    assert.equal(items.get(key), cached);
+    app.state.overrides.clear();
+    await assertServes(await app.request('./', { mode: 'navigate' }), './index.html');
+  });
+}
+
+test('status and repair check stored content after corruption or write failure', async () => {
+  const app = harness();
+  await app.lifecycle('install');
+  const items = [...app.stores.values()][0];
+  const key = new URL('app.js', defaultScope).href;
+  items.set(key, new Response('broken'));
+  assert.equal((await app.message('OFFLINE_STATUS')).ready, false);
+  app.state.failWrite = key;
+  const failed = await app.message('REPAIR_OFFLINE');
+  assert.ok(failed.error);
+  assert.equal(failed.ready, false);
+  app.state.failWrite = null;
+  assert.equal((await app.message('REPAIR_OFFLINE')).ready, true);
+  await assertServes(await app.request('./app.js'), './app.js');
+});
+
+test('a regenerated release installs separately with the same display version', async t => {
+  const old = harness();
+  await old.lifecycle('install');
+  const root = await fs.mkdtemp(join(tmpdir(), 'barcode-offline-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const tool = join(root, 'tools/update-offline-manifest.py');
+  await fs.mkdir(join(root, 'tools'));
+  await fs.copyFile(new URL('../tools/update-offline-manifest.py', import.meta.url), tool);
+  await fs.cp(webRoot, join(root, 'web'), { recursive: true });
+  await fs.writeFile(join(root, 'web/app.js'), 'new release');
+  const python = process.env.PYTHON || (process.platform === 'win32' ? 'py' : 'python3');
+  function generate(...args) { execFileSync(python, [tool, ...args], { stdio: 'pipe' }); }
+  assert.throws(() => generate('--check'));
+  generate();
+  const nextSource = await fs.readFile(join(root, 'web/sw.js'), 'utf8');
+  generate('--check');
+  generate();
+  assert.equal(await fs.readFile(join(root, 'web/sw.js'), 'utf8'), nextSource);
+  const next = harness(defaultScope, nextSource, old.stores);
+  assert.equal((await next.message('OFFLINE_STATUS')).ready, false);
+  await assert.rejects(next.lifecycle('install'));
+  assert.equal((await old.message('OFFLINE_STATUS')).ready, true);
+  next.state.overrides.set('./app.js', 'new release');
+  await next.lifecycle('install');
+  assert.equal(old.stores.size, 2);
+  const status = await next.message('OFFLINE_STATUS');
+  assert.equal(status.version, (await old.message('OFFLINE_STATUS')).version);
+  assert.equal(status.ready, true);
+  assert.equal(next.state.skipped, false);
+  await assertServes(await old.request('./app.js'), './app.js');
+  assert.equal(await (await next.request('./app.js')).text(), 'new release');
+  await next.lifecycle('activate');
+  assert.equal(old.stores.size, 1);
 });

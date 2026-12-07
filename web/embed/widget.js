@@ -124,7 +124,8 @@ function rescan() {
 function destroy() {
   if (disposed) return;
   operation++; busy = false;
-  scanner?.destroy(); cameraControls?.destroy();
+  cameraControls?.destroy(); cameraControls = null;
+  scanner?.destroy(); scanner = null;
   disposed = true; configured = false;
   if (resizeFrame !== null) window.cancelAnimationFrame(resizeFrame);
   resizeObserver?.disconnect();

@@ -23,7 +23,7 @@ function harness(page, profile, overrides = {}) {
   const options = { ...profile, ...overrides };
   const nodes = new Map(), timers = new Map(), intervals = new Map(), frameCallbacks = new Map();
   const events = new Map(), streams = [], canvasStreams = [], workers = [], messages = [], unresolvedDecodes = [];
-  const objectURLs = new Map(), revokedURLs = [], recorders = [], requestedConstraints = [], optionalConstraints = [];
+  const objectURLs = new Map(), revokedURLs = [], pendingPhotos = [], recorders = [], requestedConstraints = [], optionalConstraints = [];
   const state = { permission: options.permission || 'allow', now: 1000, frame: 1, photoCalls: 0, drawCalls: 0 };
   let identifier = 0, context;
   const nextId = () => ++identifier;
@@ -86,7 +86,12 @@ function harness(page, profile, overrides = {}) {
       node.getContext = () => ({ fillRect() {}, drawImage() { state.drawCalls++; },
         getImageData: () => ({ width: node.width, height: node.height, data: new Uint8ClampedArray(node.width * node.height * 4).fill(255) }),
       });
-      node.toBlob = (callback, mime) => { state.photoCalls++; queueMicrotask(() => callback(new Blob(['simulated-photo-bytes'], { type: mime }))); };
+      node.toBlob = (callback, mime) => {
+        state.photoCalls++;
+        const complete = () => callback(new Blob(['simulated-photo-bytes'], { type: mime }));
+        if (options.deferPhoto) pendingPhotos.push(complete);
+        else queueMicrotask(complete);
+      };
       if (options.captureStream !== false) node.captureStream = (fps) => { const captured = stream('canvas'); captured.requestedFPS = fps; return captured; };
     }
     return node;
@@ -170,7 +175,7 @@ function harness(page, profile, overrides = {}) {
     assert.equal(get(id).disabled, false, `${id} must be enabled before a simulated user click`);
     await get(id).click(); await flush();
   }
-  async function event(target, type) { await events.get(`${target}:${type}`)?.(); await flush(); }
+  async function event(target, type, detail = {}) { await events.get(`${target}:${type}`)?.({ type, ...detail }); await flush(); }
   async function runTimer(delay) {
     const entry = [...timers].find(([, timer]) => timer.delay === delay);
     assert.ok(entry, `Expected a scheduled ${delay} ms callback`);
@@ -178,7 +183,7 @@ function harness(page, profile, overrides = {}) {
   }
   return {
     context, options, nodes, get, state, streams, canvasStreams, workers, recorders, frameCallbacks,
-    messages, unresolvedDecodes, requestedConstraints, optionalConstraints, objectURLs, revokedURLs, timers, intervals,
+    messages, unresolvedDecodes, requestedConstraints, optionalConstraints, objectURLs, revokedURLs, pendingPhotos, timers, intervals,
     evaluate, click, event, runTimer,
     get active() { return evaluate(page === 'lab' ? 'camera !== null' : 'active'); },
     get error() { return get(page === 'lab' ? 'error-message' : 'error-text').textContent; },
@@ -381,6 +386,59 @@ for (const [name, options] of [['missing MediaRecorder', { recorderTypes: null }
 for (const page of pages) test(`${page}: insecure origins fail before requesting camera access`, async () => {
   const app = harness(page, iphone, { secure: false }); await app.open();
   assert.equal(app.active, false); assert.equal(app.requestedConstraints.length, 0); assert.match(app.error, /HTTPS|localhost/);
+  await app.cleanup();
+});
+
+test('lab: back-forward cache restoration clears the prepared samples and permits another capture', async () => {
+  const app = harness('lab', iphone);
+  await app.open(); await app.click('capture-photo');
+  assert.equal(app.get('sample-count').textContent, '1 prepared');
+  assert.equal(app.get('samples-list').children.length, 1);
+  assert.equal(app.objectURLs.size, 2);
+
+  await app.event('window', 'pagehide', { persisted: true });
+  await app.event('window', 'pageshow', { persisted: true });
+  assert.equal(app.objectURLs.size, 0);
+  assert.equal(app.revokedURLs.length, 2);
+  assert.equal(app.get('sample-count').textContent, '0 prepared');
+  assert.equal(app.get('samples-list').children.length, 0);
+  assert.equal(app.get('samples-empty').hidden, false);
+  assert.match(app.get('sample-capacity').textContent, /^0 of 8 samples .* 0\.0 of 150 MiB used\./);
+  assert.equal(app.get('sample-capacity').dataset.full, 'false');
+  assert.equal(app.active, false);
+  assert.equal(app.get('capture-photo').disabled, true);
+  assert.equal(app.get('expected').disabled, false);
+
+  await app.open(); await app.click('capture-photo');
+  assert.equal(app.get('sample-count').textContent, '1 prepared');
+  assert.equal(app.objectURLs.size, 2);
+  await app.cleanup();
+});
+
+test('lab: a photo finishing after back-forward cache restoration cannot recreate discarded samples', async () => {
+  const app = harness('lab', iphone, { deferPhoto: true });
+  await app.open();
+  const abandoned = app.click('capture-photo');
+  assert.equal(app.pendingPhotos.length, 1);
+
+  await app.event('window', 'pagehide', { persisted: true });
+  await app.event('window', 'pageshow', { persisted: true });
+  await app.open();
+  const current = app.click('capture-photo');
+  assert.equal(app.pendingPhotos.length, 2);
+
+  app.pendingPhotos.shift()();
+  await abandoned;
+  assert.equal(app.objectURLs.size, 0);
+  assert.equal(app.get('sample-count').textContent, '0 prepared');
+  assert.equal(app.get('samples-list').children.length, 0);
+  assert.equal(app.get('camera-toggle').disabled, true);
+
+  app.pendingPhotos.shift()();
+  await current;
+  assert.equal(app.objectURLs.size, 2);
+  assert.equal(app.get('sample-count').textContent, '1 prepared');
+  assert.equal(app.get('camera-toggle').disabled, false);
   await app.cleanup();
 });
 

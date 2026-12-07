@@ -7,7 +7,7 @@ const context = canvas.getContext('2d', { willReadFrequently: true });
 let camera = null, opening = false, cameraGeneration = 0, torch = false;
 let cameraControls = null;
 let worker = null, workerReady = null, sequence = 0, trial = null, trialStarting = false, trialReport = null, trialGeneration = 0;
-let recording = null, capturing = false, frameCallback = null, presentedFrame = null, lastFrame = null;
+let recording = null, photoCapture = null, frameCallback = null, presentedFrame = null, lastFrame = null;
 let latestFrameIdentitySource = 'unavailable', workerTimer = null, loopTimer = null;
 let prepared = [], registration = null, reloadForUpdate = false;
 const SAMPLE_LIMIT = 8, SAMPLE_BYTES_LIMIT = 150 * 1024 * 1024, RECORDING_BYTES_LIMIT = 100 * 1024 * 1024;
@@ -36,6 +36,7 @@ function requireSampleCapacity() {
   if (sampleCapacity().full) throw new Error('Sample capacity is full. Save the media and label files, then remove a sample before capturing another. Existing samples have been kept.');
 }
 function controls() {
+  const capturing = photoCapture !== null;
   const locked = !!trial || trialStarting || !!recording || capturing;
   const capacity = sampleCapacity();
   $('sample-capacity').dataset.full = String(capacity.full);
@@ -89,7 +90,7 @@ function stopCamera(message = 'Camera closed.') {
   $('camera-options').hidden = true; $('camera-message').textContent = message; controls();
 }
 async function openCamera(deviceId) {
-  if (opening || capturing) return;
+  if (opening || photoCapture) return;
   if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) { error('Open this page over HTTPS or localhost in a browser with camera support.'); return; }
   stopCamera(); clearError(); opening = true; controls();
   const token = cameraGeneration;
@@ -173,16 +174,18 @@ function renderSamples() {
   controls();
 }
 async function capturePhoto() {
-  if (capturing || trial || trialStarting || recording || opening) return;
-  clearError(); capturing = true; controls();
+  if (photoCapture || trial || trialStarting || recording || opening) return;
+  const capture = Symbol();
+  clearError(); photoCapture = capture; controls();
   try {
     requireSampleCapacity();
     const label = details(), size = paint(), identity = sampleIdentity('png');
     const blob = await new Promise((resolve, reject) => canvas.toBlob((value) => value ? resolve(value) : reject(new Error('Could not capture the photo. Try again.')), 'image/png'));
+    if (photoCapture !== capture) return;
     prepareSample(blob, policy.metadata(label, { ...identity, ...size, mediaType: 'image', mimeType: blob.type, userAgent: navigator.userAgent }));
     $('camera-message').textContent = 'Photo prepared. Save both the media and label files below.';
-  } catch (cause) { error(cause.message); }
-  finally { capturing = false; controls(); }
+  } catch (cause) { if (photoCapture === capture) error(cause.message); }
+  finally { if (photoCapture === capture) { photoCapture = null; controls(); } }
 }
 function finishRecording(discard = false) {
   if (!recording) return;
@@ -192,7 +195,7 @@ function finishRecording(discard = false) {
 }
 function captureVideo() {
   if (recording) { finishRecording(); return; }
-  if (capturing || trial || trialStarting || opening) return;
+  if (photoCapture || trial || trialStarting || opening) return;
   clearError();
   let pendingStream = null;
   try {
@@ -370,7 +373,13 @@ $('zoom').addEventListener('change', () => adjustCamera({ zoom: Number($('zoom')
 $('refresh-lab').addEventListener('click', () => { stopCamera(); reloadForUpdate = true; registration?.waiting?.postMessage({ type: 'ACTIVATE_UPDATE' }); });
 navigator.serviceWorker?.addEventListener('controllerchange', () => { if (reloadForUpdate) location.reload(); });
 document.addEventListener('visibilitychange', () => { if (document.hidden) stopCamera('Camera paused because this page is hidden. Open it again to continue.'); });
-window.addEventListener('pagehide', () => { stopCamera(); resetWorker(); for (const item of prepared) { URL.revokeObjectURL(item.mediaURL); URL.revokeObjectURL(item.metadataURL); } prepared = []; });
+window.addEventListener('pagehide', () => {
+  photoCapture = null;
+  stopCamera(); resetWorker();
+  for (const item of prepared) { URL.revokeObjectURL(item.mediaURL); URL.revokeObjectURL(item.metadataURL); }
+  prepared = [];
+  renderSamples();
+});
 controls();
 if ('serviceWorker' in navigator && window.isSecureContext) offlineStatus();
 else $('offline-status').textContent = 'Offline preparation needs HTTPS or localhost and service worker support.';

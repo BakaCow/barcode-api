@@ -2,28 +2,44 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { readFileSync } from 'node:fs';
+import { createScanner as createSDKScanner } from '../web/sdk/scanner.js';
+import { attachScannerControls as attachSDKControls } from '../web/sdk/controls.js';
 
 const source = readFileSync(new URL('../web/embed/widget.js', import.meta.url), 'utf8').replace(/^import .*;\r?\n/gm, '');
 const CHANNEL = '12'.repeat(16), ORIGIN = 'https://shop.example';
 const options = { formats: ['code128', 'qr'], confirmationFrames: 2, controls: true };
 function deferred() { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; }
-function harness({ origin = ORIGIN, channel = CHANNEL, embedded = true, policyAllowsCamera = true } = {}) {
+function harness({ origin = ORIGIN, channel = CHANNEL, embedded = true, policyAllowsCamera = true, realSDK = false } = {}) {
   const elements = new Map(), windowEvents = new Map(), documentEvents = new Map(), frames = new Map(), calls = [], sent = [], starts = [];
   let callbacks, creates = 0, controlsCreates = 0, destroyed = 0, controlsDestroyed = 0, disconnected = 0, frameId = 0, hostRevision = 0;
-  const element = () => ({ hidden: false, disabled: false, srcObject: null, textContent: '', dataset: {}, events: new Map(),
-    addEventListener(type, fn) { this.events.set(type, fn); }, removeEventListener(type, fn) { if (this.events.get(type) === fn) this.events.delete(type); },
-    getBoundingClientRect: () => ({ height: 620 }) });
+  const listeners = events => ({
+    addEventListener(type, fn) { if (!events.has(type)) events.set(type, new Set()); events.get(type).add(fn); },
+    removeEventListener(type, fn) { events.get(type)?.delete(fn); if (!events.get(type)?.size) events.delete(type); },
+  });
+  const emit = (events, type, event) => { for (const fn of events.get(type) || []) fn(event); };
+  const element = (tag) => {
+    const events = new Map(), classes = new Set();
+    return { ownerDocument: document, hidden: false, disabled: false, srcObject: null, textContent: '', dataset: {}, style: {}, events, children: [],
+      classList: { add: value => classes.add(value), remove: value => classes.delete(value), contains: value => classes.has(value) },
+      ...listeners(events),
+      append(...children) { for (const child of children) { this.children.push(child); child.parentElement = this; } },
+      replaceChildren(...children) { for (const child of [...this.children]) child.remove(); this.append(...children); },
+      remove() { if (this.parentElement) this.parentElement.children = this.parentElement.children.filter(child => child !== this); this.parentElement = null; },
+      setAttribute() {}, getBoundingClientRect: () => ({ left: 0, top: 0, width: 400, height: 620 }),
+      ...(tag === 'canvas' ? { getContext: () => ({}) } : {}) };
+  };
   const $ = id => { if (!elements.has(id)) elements.set(id, element()); return elements.get(id); };
-  $('start').disabled = $('stop').disabled = $('next').disabled = true; $('error').hidden = $('format').hidden = $('camera-controls').hidden = true;
   const parent = { postMessage(packet, target) { sent.push({ packet, target }); } };
-  const window = { parent, location: { hash: `#parentOrigin=${encodeURIComponent(origin)}&channel=${channel}` },
-    addEventListener(type, fn) { windowEvents.set(type, fn); }, removeEventListener(type, fn) { if (windowEvents.get(type) === fn) windowEvents.delete(type); },
+  const window = { parent, location: new URL(`https://scanner.example/scan/embed/#parentOrigin=${encodeURIComponent(origin)}&channel=${channel}`),
+    ...listeners(windowEvents), navigator: {},
     requestAnimationFrame(fn) { const id = ++frameId; frames.set(id, fn); return id; }, cancelAnimationFrame(id) { frames.delete(id); },
     ResizeObserver: class { observe() {} disconnect() { disconnected++; } },
   };
   if (!embedded) window.parent = window;
   const document = { hidden: false, getElementById: $, permissionsPolicy: { allowsFeature: () => policyAllowsCamera },
-    addEventListener(type, fn) { documentEvents.set(type, fn); }, removeEventListener(type, fn) { if (documentEvents.get(type) === fn) documentEvents.delete(type); } };
+    ...listeners(documentEvents), createElement: element, defaultView: window };
+  $('start').disabled = $('stop').disabled = $('next').disabled = true; $('error').hidden = $('format').hidden = $('camera-controls').hidden = true;
+  $('video').play = async () => {}; $('stage').append($('video'));
   function status(state) { callbacks.onStatus({ state, message: state + ' message' }); }
   const scanner = {
     start() { calls.push('start'); status('starting'); const request = deferred(); starts.push(request); return request.promise.then(() => { $('video').srcObject = {}; status('scanning'); }); },
@@ -32,22 +48,28 @@ function harness({ origin = ORIGIN, channel = CHANNEL, embedded = true, policyAl
     rescan() { calls.push('rescan'); status('scanning'); },
   };
   const context = vm.createContext({ window, document, URL, URLSearchParams,
-    createScanner(value) { callbacks = value; creates++; return scanner; },
-    attachScannerControls() { controlsCreates++; return { updateStatus() {}, updateCandidates() {}, destroy() { controlsDestroyed++; } }; },
+    createScanner(value) {
+      callbacks = value; creates++;
+      return realSDK ? createSDKScanner({ ...value, assetBaseUrl: new URL('../', window.location) }) : scanner;
+    },
+    attachScannerControls(value) {
+      controlsCreates++;
+      return realSDK ? attachSDKControls(value) : { updateStatus() {}, updateCandidates() {}, destroy() { controlsDestroyed++; } };
+    },
   });
   vm.runInContext(source, context);
   const packet = (type, payload = {}, revision = hostRevision) => ({ protocol: 'barcode-camera-embed', version: 1, channel: CHANNEL, revision, type, payload });
   const message = (type, payload, extra = {}) => {
     if (['stop', 'rescan', 'destroy'].includes(type)) hostRevision++;
-    windowEvents.get('message')?.({ data: packet(type, payload), source: parent, origin: ORIGIN, ...extra });
+    emit(windowEvents, 'message', { data: packet(type, payload), source: parent, origin: ORIGIN, ...extra });
   };
   return { $, parent, window, document, calls, sent, starts, status, message, packet,
     configure(value = options) { message('configure', value); },
-    fire(id) { return $(id).events.get('click')?.(); },
+    fire(id) { return $(id).events.get('click')?.values().next().value?.(); },
     flushResize() { const values = [...frames.values()]; frames.clear(); values.forEach(fn => fn()); },
-    hide() { document.hidden = true; documentEvents.get('visibilitychange')?.(); },
-    pagehide() { windowEvents.get('pagehide')?.(); },
-    get callbacks() { return callbacks; }, get counts() { return { creates, controlsCreates, destroyed, controlsDestroyed, disconnected, frames: frames.size, listeners: windowEvents.size }; },
+    hide() { document.hidden = true; emit(documentEvents, 'visibilitychange'); },
+    pagehide() { emit(windowEvents, 'pagehide'); },
+    get callbacks() { return callbacks; }, get counts() { return { creates, controlsCreates, destroyed, controlsDestroyed, disconnected, frames: frames.size, windowListeners: windowEvents.size, documentListeners: documentEvents.size }; },
   };
 }
 
@@ -159,4 +181,33 @@ test('controls can be omitted, resize is bounded/deduplicated, and destroy remov
   assert.equal(h.counts.destroyed, 1); assert.equal(h.counts.disconnected, 1); assert.equal(h.counts.frames, 0);
   const messages = h.sent.length; h.callbacks.onScan({ text: 'stale', format: 'qr' }); h.message('configure', options);
   assert.equal(h.sent.length, messages); assert.equal(h.$('start').disabled, true); assert.equal(h.$('status').textContent, 'Scanner closed.');
+});
+
+test('destroying the widget with real scanner controls closes cleanly without an error packet', async () => {
+  const h = harness({ realSDK: true });
+  h.configure();
+  assert.ok(h.sent.some(event => event.packet.type === 'ready'));
+  assert.equal(h.$('camera-controls').children.length, 1);
+  h.message('stop');
+  assert.equal(h.sent.findLast(event => event.packet.type === 'status').packet.payload.state, 'stopped');
+  assert.equal(h.$('start').disabled, false);
+  assert.equal(h.$('camera-controls').children.length, 1);
+
+  h.message('destroy');
+  h.message('destroy');
+  await new Promise(resolve => setImmediate(resolve));
+
+  const errors = h.sent.filter(event => event.packet.type === 'error').map(event => event.packet.payload.message);
+  assert.deepEqual(errors, []);
+  assert.equal(h.sent.findLast(event => event.packet.type === 'status').packet.payload.state, 'destroyed');
+  assert.equal(h.$('error').hidden, true);
+  assert.equal(h.$('status').textContent, 'Scanner closed.');
+  assert.equal(h.$('camera-controls').hidden, true);
+  assert.equal(h.$('camera-controls').children.length, 0);
+  assert.equal(h.$('stage').classList.contains('scanner-controls-stage'), false);
+  assert.equal(h.$('start').events.has('click'), false);
+  assert.equal(h.counts.windowListeners, 0);
+  assert.equal(h.counts.documentListeners, 0);
+  assert.equal(h.counts.disconnected, 2);
+  assert.equal(h.counts.frames, 0);
 });

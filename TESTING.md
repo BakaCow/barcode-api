@@ -1,5 +1,47 @@
 # Verification
 
+## Application audit repairs (7 December 2026)
+
+The six confirmed audit findings are repaired. Offline release **1.13.3** pins
+all 81 core asset responses to SHA-256 hashes and a content-specific cache name.
+Install and repair verify the complete download batch before writing it;
+readiness checks stored bytes. Missing or unreadable cached files recover only
+from a matching network response. Mismatched release files return HTTP 503.
+CI checks the generated manifest with `tools/update-offline-manifest.py --check`.
+
+Both upload endpoints reject image dimensions above 65,535 pixels with HTTP 413
+before loading pixels. Working images, rotation and enlargement also respect
+that shared native decoder limit. The exact boundary is exercised through the
+real decoder on both axes and endpoints. Unsigned 16-bit grayscale PNGs use
+full-range conversion, preserving exact transparent samples before quantization.
+Regressions verify exact QR payloads and bytes, flat images and transparency.
+
+Browser regressions cover clearing lab samples and stale photo completions on
+page exit, including a persisted page lifecycle, and destroying the embedded
+scanner without sending a false error. Benchmark labels display the intended
+multiplication sign, middle dots and em dash.
+
+Initial audit checks, before integrating the newer GitHub commits:
+**588 Python tests passed**, one existing Windows skip and
+one upstream Starlette/HTTPX deprecation warning; **742 JavaScript tests passed**.
+The OpenAPI export, strict TypeScript declarations, React production build and
+offline manifest check also pass. Targeted regressions were first observed
+failing before their fixes. Independent reviews approved all six repairs.
+
+After integrating GitHub's three newer EAN-13, QR text and phone-photo fixes,
+the combined release passes **647 Python tests** (one existing Windows skip,
+no warnings) and **775 JavaScript tests**. The offline manifest, OpenAPI export,
+strict TypeScript check and React production build also pass. The regenerated
+offline manifest includes the latest scanner worker in release **1.13.3**.
+
+A fresh local browser installation reached Offline ready. A separate synthetic
+camera surface verified lab capture, empty samples on navigation back, camera
+restart, benchmark cancellation and corrected symbols, and embed camera startup.
+The browser test tab became unavailable before confirming an embedded cart
+result; automated embed integration tests passed. This pass does not measure
+recognition accuracy, physical Android/iPhone cameras, production load, Linux CI
+or a server-disconnected browser reload.
+
 ## Number-system-1 UPC-E withheld (16 November 2026)
 
 The fix below returns the whole EAN-13 when a tilted label is crossed only

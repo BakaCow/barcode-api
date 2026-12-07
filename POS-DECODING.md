@@ -40,9 +40,10 @@ Keep the API key in trusted server-side configuration or your local administrati
 | Uploaded `frames` | One to five images in one request |
 | Combined image file size | At most 10 MiB across all uploads, including duplicate uploads |
 | Combined decoded image size | At most 20 million pixels across all uploads, including duplicate uploads |
+| Individual image dimensions | Width and height each at most 65,535 pixels |
 | `options` JSON | At most 8,192 UTF-8 bytes |
 
-Unknown option keys, duplicate format names, unsupported names and non-integer confirmation values are rejected with HTTP 422. Only the multipart fields `frames` and `options` are accepted; supply `options` once as text, not as an uploaded JSON file. The entire multipart request is also bounded to 10 MiB plus 64 KiB of overhead. Authentication failures return 401, invalid images 400, unsupported or animated images 415, and exceeded byte or pixel budgets 413. All images and options are validated before decoding starts.
+Unknown option keys, duplicate format names, unsupported names and non-integer confirmation values are rejected with HTTP 422. Only the multipart fields `frames` and `options` are accepted; supply `options` once as text, not as an uploaded JSON file. The entire multipart request is also bounded to 10 MiB plus 64 KiB of overhead. Authentication failures return 401, invalid images 400, unsupported or animated images 415, and exceeded byte, dimension or pixel budgets 413. All images and options are validated before decoding starts.
 
 The allowlist is passed to the native reader on its initial pass and respected by recovery passes; it is not merely a filter on the final response. Recovery remains bounded and follows the format-specific checks in the existing image reader. `GET /v1/formats` includes a `pos` object with the supported formats, defaults and image budgets.
 

@@ -18,7 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse, RedirectResponse
 import zxingcpp
-from barcode_reader import canonical_format_name, read_barcodes
+from barcode_reader import MAX_IMAGE_DIMENSION, canonical_format_name, read_barcodes
 from pos_decoding import POS_FORMATS, PosOptions, PosResponse, decide_pos
 from hosting import BusinessControls, HostingConfig, HostingState
 
@@ -265,13 +265,26 @@ def load_image(content: bytes, *, pixel_limit: int) -> Image.Image:
             # depth map, as MPO. Its first frame is the photograph; only that is read.
             if source.format not in {"PNG", "JPEG", "MPO", "WEBP"}:
                 raise HTTPException(415, "Upload a PNG, JPEG, or WebP image.")
+            if max(source.size) > MAX_IMAGE_DIMENSION:
+                raise HTTPException(413, f"Image width and height must each be at most {MAX_IMAGE_DIMENSION} pixels.")
             if source.width * source.height > pixel_limit:
                 raise HTTPException(413, "Images exceed the available decoded pixel budget (20 megapixels per request).")
             if source.format != "MPO" and getattr(source, "n_frames", 1) != 1:
                 raise HTTPException(415, "Animated and multi-frame images are not supported.")
-            with ImageOps.exif_transpose(source) as oriented, oriented.convert("RGBA") as normalized:
+            with ImageOps.exif_transpose(source) as oriented:
+                if oriented.mode == "I;16":
+                    # Map the full 16-bit range to 8-bit grayscale before RGB conversion clips it.
+                    levels = [(sample + 128) // 257 for sample in range(65_536)]
+                    transparent_sample = oriented.info.get("transparency")
+                    if transparent_sample is not None:
+                        # Composite on white before distinct samples can map to the same level.
+                        levels[transparent_sample] = 255
+                    with oriented.convert("I") as integers, integers.point(levels, "L") as gray:
+                        gray.info.pop("transparency", None)
+                        return gray.convert("RGB")
                 # Composite transparency on white so transparent backgrounds remain readable.
-                with Image.new("RGBA", normalized.size, "white") as background:
+                with (oriented.convert("RGBA") as normalized,
+                      Image.new("RGBA", oriented.size, "white") as background):
                     with Image.alpha_composite(background, normalized) as composite:
                         return composite.convert("RGB")
     except (Image.DecompressionBombError, Image.DecompressionBombWarning) as exc:
