@@ -123,3 +123,75 @@ def test_recovered_motion_still_requires_distinct_pos_images(client, family):
     assert confirmed['status'] == 'confirmed', confirmed
     assert confirmed['barcode']['text'] == case['expected'][0]['text']
     assert confirmed['confirmation']['distinct_frames'] == 2
+
+
+@pytest.mark.parametrize('name,damage_started,locator_elapsed,expected_read', [
+    ('code128/qr-upgrade-code128-label-1/small-in-frame-2', 0, .2, True),
+    ('code128/qr-upgrade-code128-label-3/small-in-frame-2', 0, .2, True),
+    ('ean13/qr-upgrade-ean13-label-1/small-in-frame-2', 0, .2, True),
+    ('ean13/qr-upgrade-ean13-label-2/small-in-frame-2', 0, .2, True),
+    ('ean13/qr-upgrade-ean13-label-1/small-in-frame-2', 0, .701, False),
+    ('ean13/qr-upgrade-ean13-label-1/small-in-frame-2', 2.35, .2, False),
+], ids=['code128-1', 'code128-3', 'ean13-1', 'ean13-2',
+        'damage-budget-exhausted', 'request-budget-exhausted'])
+def test_tiny_upload_waits_for_complete_damage_inspection(client, monkeypatch, name,
+                                                        damage_started, locator_elapsed, expected_read):
+    import barcode_reader
+    import linear_signal
+    import qr_damage
+    import qr_recovery
+    import qr_signal
+
+    case = next(case for case in TARGETS if case['name'] == name)
+    clock, damage_active, locator_calls = [0.0], [False], []
+    results = {'linear': [], 'signal': [], 'damage': []}
+    for module in (barcode_reader, linear_signal, qr_damage, qr_recovery, qr_signal):
+        monkeypatch.setattr(module, 'monotonic', lambda: clock[0])
+    original_locator = qr_recovery.find_proposals
+
+    def locate(image, deadline, limit=3):
+        # Delay only the damage helper's full-source scan, after the real
+        # linear and QR signal helpers have completed their own searches.
+        if damage_active[0]:
+            locator_calls.append(image.size)
+            clock[0] += locator_elapsed
+        return original_locator(image, deadline, limit)
+
+    def observe(module, key):
+        original = module.recover
+
+        def recover(*args, **kwargs):
+            if key == 'damage':
+                clock[0] = damage_started
+                damage_active[0] = True
+            try:
+                result = original(*args, **kwargs)
+                results[key].append(result)
+                return result
+            finally:
+                if key == 'damage':
+                    damage_active[0] = False
+
+        monkeypatch.setattr(module, 'recover', recover)
+
+    monkeypatch.setattr(qr_recovery, 'find_proposals', locate)
+    observe(linear_signal, 'linear')
+    observe(qr_signal, 'signal')
+    observe(qr_damage, 'damage')
+    response = client.post('/v1/barcodes/read', files={'file': ('source.png', png(case), 'image/png')})
+    assert response.status_code == 200, response.text
+    expected = case['expected'][0]['text']
+    assert len(results['linear']) == 1 and results['linear'][0].complete
+    assert [entry.code.bytes for entry in results['linear'][0].observations] == [expected.encode()]
+    assert len(results['signal']) == 1 and results['signal'][0].complete
+    assert locator_calls == [(case['width'], case['height'])]
+    assert len(results['damage']) == 1 and results['damage'][0].complete is expected_read
+    found = response.json()['barcodes']
+    if expected_read:
+        assert len(found) == 1
+        assert (found[0]['format'], found[0]['text']) == (case['name'].split('/')[0], expected)
+        assert base64.b64decode(found[0]['bytes_base64']) == expected.encode()
+        assert all(0 <= point['x'] <= case['width'] and 0 <= point['y'] <= case['height']
+                   for point in found[0]['position'])
+    else:
+        assert found == [], 'An incomplete damage search must still veto the unique linear result.'

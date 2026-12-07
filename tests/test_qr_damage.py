@@ -147,6 +147,32 @@ def test_locator_can_finish_a_bounded_full_scan_but_never_extends_caller_deadlin
         assert not limited.complete and not limited.observations
 
 
+@pytest.mark.parametrize('elapsed,complete', [(.2, True), (.701, False)],
+                         ids=['slower-complete-locator', 'damage-budget-exhausted'])
+def test_full_size_damage_locator_uses_remaining_helper_budget(monkeypatch, elapsed, complete):
+    clock = [0.0]
+    monkeypatch.setattr(qr_damage, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(qr_recovery, 'monotonic', lambda: clock[0])
+    original_locator = qr_recovery.find_proposals
+    calls = []
+
+    def locate(image, deadline, limit=3):
+        calls.append(image.size)
+        # Model elapsed locator work while retaining its real pixel scan and
+        # deadline checks. The helper still has its own 700 ms total limit.
+        clock[0] = elapsed
+        return original_locator(image, deadline, limit)
+
+    monkeypatch.setattr(qr_recovery, 'find_proposals', locate)
+    case = next(case for case in CASES
+                if case['name'] == 'code128/signal-upgrade-code128-label-1/small-in-frame-2')
+    with pixels(case) as image:
+        found = qr_damage.recover(image, deadline=2.5)
+    assert calls == [(case['width'], case['height'])]
+    assert found.complete is complete
+    assert not found.observations
+
+
 @pytest.mark.parametrize('change',[{'valid':False},{'error':'invalid'},{'format':zxingcpp.BarcodeFormat.Code128}])
 def test_invalid_native_status_and_wrong_families_do_not_escape(monkeypatch,change):
     native=zxingcpp.read_barcodes

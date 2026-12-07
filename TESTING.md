@@ -1,5 +1,32 @@
 # Verification
 
+## CI QR damage scan deadline (7 December 2026)
+
+GitHub run `47750827924` failed five Python checks: a full-size linear image
+could not finish QR damage inspection, and four tiny Code 128/EAN-13 uploads
+returned no result. The damage helper gave its locator a separate 150 ms
+deadline, so slower processing vetoed already-proven linear readings despite
+time remaining. The locator now shares the existing 700 ms helper budget,
+still capped by the reader's 2.5-second deadline. Incomplete inspections still
+withhold unique results, and payload, geometry and ambiguity checks are unchanged.
+
+Eight new regressions use the real images, locator and decoders with controlled
+clocks. They reproduce all five failures with 200 ms of locator work and retain
+rejection when either the helper or request deadline expires. All five positive
+regressions failed before the fix; the three expiry controls passed. A separate
+slower-clock reproduction also recovered all five cases after the correction.
+All 64 focused damage/API/batch checks pass, including conflicting and unreadable
+neighbor cases. The full local Python suite passes **655 tests**, with one
+existing Windows skip. OpenAPI and offline manifest checks pass.
+
+The workflow's API damage benchmark completes without errors or unexpected
+outputs: **157/171** exact positive reads and **48/48** negative rejections.
+These are development fixtures, not a new held-out or real-phone accuracy claim.
+
+This is local Windows verification and controlled timing, not a new GitHub
+Actions result. The failed CI run remains failed until updated code is pushed
+and a new run completes.
+
 ## Application audit repairs (7 December 2026)
 
 The six confirmed audit findings are repaired. Offline release **1.13.3** pins

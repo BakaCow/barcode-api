@@ -288,10 +288,10 @@ def recover(image,*,deadline):
     deadline=min(deadline,monotonic()+.7)
     if image.mode!='L' or min(image.size)<1 or image.width*image.height>4_000_000 or monotonic()>=deadline:
         return Result((),False,0,0)
-    # Python must finish inspecting the same bounded 960-pixel thumbnail even
-    # when it contains no QR. A too-short locator slice would veto an already
-    # proven linear observation merely because this additional search timed out.
-    search=qr_recovery.find_proposals(image,min(deadline,monotonic()+.15))
+    # The bounded 960-pixel locator shares the helper's 700 ms budget, already
+    # clipped to the caller's deadline. A separate 150 ms slice can expire on
+    # slower CPUs and veto a proven linear read despite time remaining.
+    search=qr_recovery.find_proposals(image,deadline)
     observations=[];identities=set();resolved=set();passes=0;complete=search.complete
     for proposal_index,proposal in enumerate(search.proposals):
         if monotonic()>=deadline:complete=False;break
